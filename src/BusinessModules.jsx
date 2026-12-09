@@ -363,19 +363,20 @@ const isEnteredLine = line => Boolean(String(line?.description || '').trim());
 const cleanDocumentLines = lines => (lines || []).filter(isEnteredLine);
 
 
-// Compare editable business values only; ignore generated metadata and empty rows.
-function invoiceRevisionSignature(r) {
+// Material revision fields only. Descriptions are free text, not product IDs.
+function invoiceRevisionMaterial(r) {
     const text = v => String(v ?? '').trim();
-    const fields = ['client_id','date','status','seller_name','seller_cr','seller_vat','seller_address','seller_phone','seller_email','buyer_phone','buyer_id','bank_name','bank_account_name','bank_account_number','bank_iban','bank_swift'];
-    return JSON.stringify([
-        ...fields.map(k => text(r[k])),
-        text(r.invoice_time || r.invoice_timestamp?.slice(11,16)),
-        text(r.reference_number ?? r.po_number),
-        text(String(r.notes || '').replace(/(?:\n|^)(?:Amount paid: SAR [\d,.]+\. Pending balance: SAR [\d,.]+\.)/g, '')),
-        (r.items || []).filter(x => text(x.description)).map(x => [text(x.description), Number(x.quantity), Number(x.unit_price), Number(x.discount_value ?? 0), Number(x.discount_value ?? 0) === 0 ? '' : (x.discount_type === 'fixed' ? 'fixed' : 'percent'), Number(x.vat_rate ?? 15)]),
-        (r.adjustments || []).filter(x => Number(x.amount) !== 0).map(x => [text(x.type), ['Deduction','Retention'].includes(x.type) ? -Math.abs(Number(x.amount)) : Number(x.amount)])
-    ]);
+    const sorted = rows => rows.map(x => JSON.stringify(x)).sort();
+    return {
+        client: text(r.client_id),
+        items: sorted((r.items || []).filter(x => text(x.description)).map(x => [Number(x.quantity), Number(x.unit_price), Number(x.discount_value ?? 0), Number(x.discount_value ?? 0) === 0 ? '' : (x.discount_type === 'fixed' ? 'fixed' : 'percent'), Number(x.vat_rate ?? 15)])),
+        adjustments: sorted((r.adjustments || []).filter(x => Number(x.amount) !== 0).map(x => ['Deduction','Retention'].includes(x.type) ? -Math.abs(Number(x.amount)) : Number(x.amount)))
+    };
 }
+function invoiceRevisionSignature(r) {
+    return JSON.stringify(invoiceRevisionMaterial(r));
+}
+
 
 export function DocumentModal({ kind, editing, clients, role, request, onSaved, close, ClientForm }) {
     const invoice = ['Invoices', 'ProformaInvoices'].includes(kind); 
@@ -518,7 +519,7 @@ export function DocumentModal({ kind, editing, clients, role, request, onSaved, 
 
     async function persist() { 
         setError(''); 
-        if (!hasRevisionChanges) { setError('No changes detected. Modify at least one invoice detail before submitting.'); return; }
+        if (!hasRevisionChanges) { setError('No material changes detected. Change the registered client, item quantity, rate, discount, VAT, item count or adjustment amount before submitting.'); return; }
         if (!form.client_id) { setError('Select a client first'); return; } 
         if (!cleanDocumentLines(form.items).length || cleanDocumentLines(form.items).some(x => !x.description?.trim() || !Number.isFinite(Number(x.quantity)) || Number(x.quantity) <= 0 || (invoice && (!Number.isFinite(Number(x.unit_price)) || Number(x.unit_price) < 0)))) {
             setError('Add a description and a valid positive quantity for every item');
@@ -530,7 +531,15 @@ export function DocumentModal({ kind, editing, clients, role, request, onSaved, 
         } 
         if (invoice && !String(form.seller_name||'').trim()) { setError('Enter the seller company name'); return; } 
         
-        if(revision&&!window.confirm('The original invoice will remain unchanged. Saving will create a new invoice with a unique number. Do you wish to proceed?'))return;
+        if (revision) {
+            const before = invoiceRevisionMaterial(editing), after = invoiceRevisionMaterial(form);
+            const changes = [];
+            if (before.client !== after.client) changes.push('Registered client changed');
+            if (JSON.stringify(before.items) !== JSON.stringify(after.items)) changes.push(`Item quantities, prices, discounts, VAT or count changed (${before.items.length} → ${after.items.length} items)`);
+            if (JSON.stringify(before.adjustments) !== JSON.stringify(after.adjustments)) changes.push('Additional charge / deduction amounts changed');
+            const oldTotals = invoiceTotals(cleanDocumentLines(editing.items), editing.adjustments);
+            if (!window.confirm(['Significant changes detected:', ...changes, `Grand total: ${sar(oldTotals.total)} → ${sar(totals.total)}`, `Difference: ${sar(num(totals.total - oldTotals.total))}`, 'The original invoice will remain unchanged. Create a new invoice with a unique number?'].join('\n'))) return;
+        }
         setBusy(true); 
         try {
             const payload = editing && !revision 
@@ -746,12 +755,12 @@ export function DocumentModal({ kind, editing, clients, role, request, onSaved, 
             </div>
 
             <div className="modal-footer business-footer">
-                {revision && !hasRevisionChanges && <span className="field-hint" role="status">No changes detected. Modify an invoice detail to submit.</span>}
+                {revision && !hasRevisionChanges && <span className="field-hint" role="status">No material changes detected. Change an item, financial value or registered client to submit.</span>}
                 <button type="button" className="secondary" onClick={close}>Cancel</button>
                 <button type="button" className="secondary" onClick={() => previewDocumentPdf(previewRecord(), kind, kind === 'Invoices' ? invoiceQrMarkup(previewRecord()) : '')}>
                     <Eye size={16}/> Preview
                 </button>
-                <button type="button" className="primary" disabled={busy || !hasRevisionChanges} title={!hasRevisionChanges ? "No changes detected" : undefined} onClick={persist}>
+                <button type="button" className="primary" disabled={busy || !hasRevisionChanges} title={!hasRevisionChanges ? "No material changes detected" : undefined} onClick={persist}>
                     <Download size={16}/> {busy ? 'Submitting…' : 'Submit'}
                 </button>
             </div>

@@ -347,19 +347,20 @@ async function audit(env, user, action, table, record) {
         return false;
     }
 }
-// Compare editable business values only; ignore generated metadata and empty rows.
-function invoiceRevisionSignature(r) {
+// Material revision fields only. Descriptions are free text, not product IDs.
+function invoiceRevisionMaterial(r) {
     const text = v => String(v ?? '').trim();
-    const fields = ['client_id','date','status','seller_name','seller_cr','seller_vat','seller_address','seller_phone','seller_email','buyer_phone','buyer_id','bank_name','bank_account_name','bank_account_number','bank_iban','bank_swift'];
-    return JSON.stringify([
-        ...fields.map(k => text(r[k])),
-        text(r.invoice_time || r.invoice_timestamp?.slice(11,16)),
-        text(r.reference_number ?? r.po_number),
-        text(String(r.notes || '').replace(/(?:\n|^)(?:Amount paid: SAR [\d,.]+\. Pending balance: SAR [\d,.]+\.)/g, '')),
-        (r.items || []).filter(x => text(x.description)).map(x => [text(x.description), Number(x.quantity), Number(x.unit_price), Number(x.discount_value ?? 0), Number(x.discount_value ?? 0) === 0 ? '' : (x.discount_type === 'fixed' ? 'fixed' : 'percent'), Number(x.vat_rate ?? 15)]),
-        (r.adjustments || []).filter(x => Number(x.amount) !== 0).map(x => [text(x.type), ['Deduction','Retention'].includes(x.type) ? -Math.abs(Number(x.amount)) : Number(x.amount)])
-    ]);
+    const sorted = rows => rows.map(x => JSON.stringify(x)).sort();
+    return {
+        client: text(r.client_id),
+        items: sorted((r.items || []).filter(x => text(x.description)).map(x => [Number(x.quantity), Number(x.unit_price), Number(x.discount_value ?? 0), Number(x.discount_value ?? 0) === 0 ? '' : (x.discount_type === 'fixed' ? 'fixed' : 'percent'), Number(x.vat_rate ?? 15)])),
+        adjustments: sorted((r.adjustments || []).filter(x => Number(x.amount) !== 0).map(x => ['Deduction','Retention'].includes(x.type) ? -Math.abs(Number(x.amount)) : Number(x.amount)))
+    };
 }
+function invoiceRevisionSignature(r) {
+    return JSON.stringify(invoiceRevisionMaterial(r));
+}
+
 
 function cleanSpecial(table, b, r) {
     if (!['Invoices', 'ProformaInvoices', 'DeliveryNotes'].includes(table))
@@ -627,7 +628,7 @@ async function handle(req, env) {
                     clearSheetCache(env, table);
                     const original = (await records(env, table, true)).find(r => r.id === b.revision_of && visible(user, r));
                     if (!original) return reply({error:'Original invoice not found'},404,origin);
-                    if (invoiceRevisionSignature(original) === invoiceRevisionSignature(rec)) return reply({error:'No changes detected. Modify at least one invoice detail before submitting.'},409,origin);
+                    if (invoiceRevisionSignature(original) === invoiceRevisionSignature(rec)) return reply({error:'No material changes detected. Change the registered client, item quantity, rate, discount, VAT, item count or adjustment amount before submitting.'},409,origin);
                     rec.revision_of=original.id; rec.original_reference=original.reference;
                 }
                 
