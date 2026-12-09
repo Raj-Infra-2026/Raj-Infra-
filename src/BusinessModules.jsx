@@ -366,6 +366,7 @@ const cleanDocumentLines = lines => (lines || []).filter(isEnteredLine);
 export function DocumentModal({ kind, editing, clients, role, request, onSaved, close, ClientForm }) {
     const invoice = ['Invoices', 'ProformaInvoices'].includes(kind); 
     const proforma = kind === 'ProformaInvoices';
+    const revision = kind==='Invoices' && !!editing;
     const [form, setForm] = useState(() => ({ 
         ...editing, 
         client_id: editing?.client_id || '', 
@@ -500,13 +501,14 @@ export function DocumentModal({ kind, editing, clients, role, request, onSaved, 
         } 
         if (invoice && !String(form.seller_name||'').trim()) { setError('Enter the seller company name'); return; } 
         
+        if(revision&&!window.confirm('The original invoice will remain unchanged. Saving will create a new invoice with a unique number. Do you wish to proceed?'))return;
         setBusy(true); 
         try {
-            const payload = editing 
+            const payload = editing && !revision 
                 ? { notes: form.notes, items: cleanDocumentLines(form.items), status: form.status, ...(invoice ? {buyer_phone:form.buyer_phone,buyer_id:form.buyer_id,bank_name:form.bank_name,bank_account_name:form.bank_account_name,bank_account_number:form.bank_account_number,bank_iban:form.bank_iban,bank_swift:form.bank_swift} : {}), ...(kind === 'DeliveryNotes' ? { delivery_instructions: form.delivery_instructions } : {}) } 
-                : { ...previewRecord() };
-            const path = '/records/' + kind + (editing ? '/' + encodeURIComponent(editing.id) : '');
-            const d = await request(path, { method: editing ? 'PATCH' : 'POST', body: JSON.stringify(payload) });
+                : { ...previewRecord(), ...(revision?{revision_of:editing.id}:{}) };
+            const path = '/records/' + kind + (editing && !revision ? '/' + encodeURIComponent(editing.id) : '');
+            const d = await request(path, { method: editing && !revision ? 'PATCH' : 'POST', body: JSON.stringify(payload) });
             
             try { 
                 await downloadDocumentPdf({ ...d.record, ...(invoice ? {buyer_phone:form.buyer_phone,buyer_id:form.buyer_id,bank_name:form.bank_name,bank_account_name:form.bank_account_name,bank_account_number:form.bank_account_number,bank_iban:form.bank_iban,bank_swift:form.bank_swift} : {}), seller_name_ar: d.record.seller_name_ar || company?.name_ar || '', seller_email: company?.email || d.record.seller_email || '', seller_website: company?.website || '', seller_address: d.record.seller_address || [company?.address,company?.district,company?.city,company?.postal_code].filter(Boolean).join(', '), buyer_address: d.record.buyer_address || clientList.find(x=>x.id===d.record.client_id)?.address || '', company_logo: d.record.company_logo || company?.logo_data || '' }, kind, kind === 'Invoices' ? invoiceQrMarkup(d.record) : '', 'issued'); 
@@ -545,7 +547,7 @@ export function DocumentModal({ kind, editing, clients, role, request, onSaved, 
             <div className="modal-header">
                 <div>
                     <span className="overline">{proforma ? 'PROFORMA BUILDER' : invoice ? 'INVOICE BUILDER' : 'DELIVERY NOTE BUILDER'}</span>
-                    <h2>{editing ? 'Edit ' : 'New '}{proforma ? 'Proforma Invoice' : invoice ? 'Invoice' : 'Delivery Note'}</h2>
+                    <h2>{revision ? 'Revise ' : editing ? 'Edit ' : 'New '}{proforma ? 'Proforma Invoice' : invoice ? 'Invoice' : 'Delivery Note'}</h2>
                 </div>
                 <button type="button" className="icon-btn" onClick={close}><X /></button>
             </div>
@@ -622,11 +624,11 @@ export function DocumentModal({ kind, editing, clients, role, request, onSaved, 
                         {form.items.map((x, i) => (
                           <div className="compact-document-row" key={i}>
                             <input aria-label={`Item ${i + 1} description`} value={x.description || ''} maxLength={3000} onChange={e => setLine(i, 'description', capitalizeStart(e.target.value))} placeholder="Item name / description" />
-                            <input disabled={!!editing} aria-label={`Item ${i + 1} quantity`} type="number" min="0.001" step="any" value={x.quantity} onChange={e => setLine(i, 'quantity', e.target.value)} />
+                            <input disabled={!!editing && !revision} aria-label={`Item ${i + 1} quantity`} type="number" min="0.001" step="any" value={x.quantity} onChange={e => setLine(i, 'quantity', e.target.value)} />
                             {invoice ? <>
-                              <input disabled={!!editing} aria-label={`Item ${i + 1} rate`} type="number" min="0" step="0.01" value={x.unit_price ?? ''} onChange={e => setLine(i, 'unit_price', e.target.value)} placeholder="Rate" />
-                              <div className="alif-item-discount"><input disabled={!!editing} aria-label={`Item ${i + 1} discount`} type="number" min="0" max={x.discount_type === 'fixed' ? undefined : 100} step="0.01" value={x.discount_value ?? 0} onChange={e => setLine(i, 'discount_value', e.target.value)}/><select disabled={!!editing} aria-label={`Item ${i + 1} discount type`} value={x.discount_type || 'percent'} onChange={e => setLine(i, 'discount_type', e.target.value)}><option value="percent">%</option><option value="fixed">SAR</option></select></div>
-                              <div className="alif-lines-vat-cell"><input disabled={!!editing} aria-label={`Item ${i + 1} VAT percent`} type="number" min="0" max="100" step="0.01" value={x.vat_rate ?? 15} onChange={e => setLine(i, 'vat_rate', e.target.value)}/></div>
+                              <input disabled={!!editing && !revision} aria-label={`Item ${i + 1} rate`} type="number" min="0" step="0.01" value={x.unit_price ?? ''} onChange={e => setLine(i, 'unit_price', e.target.value)} placeholder="Rate" />
+                              <div className="alif-item-discount"><input disabled={!!editing && !revision} aria-label={`Item ${i + 1} discount`} type="number" min="0" max={x.discount_type === 'fixed' ? undefined : 100} step="0.01" value={x.discount_value ?? 0} onChange={e => setLine(i, 'discount_value', e.target.value)}/><select disabled={!!editing && !revision} aria-label={`Item ${i + 1} discount type`} value={x.discount_type || 'percent'} onChange={e => setLine(i, 'discount_type', e.target.value)}><option value="percent">%</option><option value="fixed">SAR</option></select></div>
+                              <div className="alif-lines-vat-cell"><input disabled={!!editing && !revision} aria-label={`Item ${i + 1} VAT percent`} type="number" min="0" max="100" step="0.01" value={x.vat_rate ?? 15} onChange={e => setLine(i, 'vat_rate', e.target.value)}/></div>
                               <output className="compact-line-amount">{sar(invoiceLineAmounts(x).total)}</output>
                             </> : <>
                               <input aria-label={`Item ${i + 1} unit`} value={x.unit || ''} onChange={e => setLine(i, 'unit', e.target.value)} placeholder="Unit" />
@@ -651,19 +653,19 @@ export function DocumentModal({ kind, editing, clients, role, request, onSaved, 
                         <div className="adjustment-editor">
                             <div className="adjustment-heading">
                                 <div><strong>Additional Charges / Deductions</strong></div>
-                                <button type="button" disabled={!!editing} className="secondary adjustment-add" onClick={() => set('adjustments', [...(form.adjustments || []), { type: 'Shipping Charges', amount: 0 }])}><Plus size={16}/> Add Charge / Deduction</button>
+                                <button type="button" disabled={!!editing && !revision} className="secondary adjustment-add" onClick={() => set('adjustments', [...(form.adjustments || []), { type: 'Shipping Charges', amount: 0 }])}><Plus size={16}/> Add Charge / Deduction</button>
                             </div>
                             {(form.adjustments || []).map((row, i) => (
                                 <div className="adjustment-row" key={i}>
                                     <label>Charge / Deduction
-                                        <select disabled={!!editing} aria-label="Adjustment type" value={row.type} onChange={e => set('adjustments', form.adjustments.map((r, j) => i === j ? { ...r, type: e.target.value } : r))}>
+                                        <select disabled={!!editing && !revision} aria-label="Adjustment type" value={row.type} onChange={e => set('adjustments', form.adjustments.map((r, j) => i === j ? { ...r, type: e.target.value } : r))}>
                                             {ADJUSTMENT_TYPES.map(type => <option key={type}>{type}</option>)}
                                         </select>
                                     </label>
                                     <label>Amount (SAR)
-                                        <input disabled={!!editing} aria-label="Adjustment amount in SAR" type="number" step="0.01" value={row.amount} onChange={e => set('adjustments', form.adjustments.map((r, j) => i === j ? { ...r, amount: e.target.value } : r))}/>
+                                        <input disabled={!!editing && !revision} aria-label="Adjustment amount in SAR" type="number" step="0.01" value={row.amount} onChange={e => set('adjustments', form.adjustments.map((r, j) => i === j ? { ...r, amount: e.target.value } : r))}/>
                                     </label>
-                                    <button type="button" disabled={!!editing} className="icon-btn" aria-label="Remove adjustment" onClick={() => set('adjustments', form.adjustments.filter((_, j) => i !== j))}><X size={16}/></button>
+                                    <button type="button" disabled={!!editing && !revision} className="icon-btn" aria-label="Remove adjustment" onClick={() => set('adjustments', form.adjustments.filter((_, j) => i !== j))}><X size={16}/></button>
                                 </div>
                             ))}
                             <div><span>Adjustments</span><b>{sar(totals.adjustments)}</b></div>

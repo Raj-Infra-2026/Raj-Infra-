@@ -52,9 +52,9 @@ function safeEqual(a, b) { if (typeof a !== 'string' || typeof b !== 'string')
 async function passwordOK(u, password) { if (typeof password !== 'string' || password.length > 256)
     return false; if (u.password_hash && u.password_salt) {
     const raw = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
-    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(u.password_salt), iterations: 100000 }, raw, 256);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(u.password_salt), iterations: u.password_salt.startsWith('v2:') ? 600000 : 100000 }, raw, 256);
     return safeEqual(b64(bits), u.password_hash);
-} return !!u.password && safeEqual(u.password, password); }
+} return false; }
 async function googleToken(env) { if (tokenCache.value && Date.now() < tokenCache.expires)
     return tokenCache.value; if (tokenPending)
     return tokenPending; tokenPending = (async () => { const sa = parseJSON(env.SERVICE_ACCOUNT_JSON, {}); if (!sa.client_email || !sa.private_key)
@@ -98,7 +98,7 @@ async function googleSheetsRequest(url, options, table) {
         const response = await fetch(url, options);
         if (response.ok) return response.json();
 
-        if ((response.status === 429 || response.status >= 500) && attempt < 3) {
+        if ((response.status === 429 || response.status >= 500) && attempt < 3 && !url.includes(':append')) {
             await new Promise(resolve => setTimeout(resolve, retryDelayMs(response, attempt)));
             continue;
         }
@@ -184,7 +184,7 @@ async function sheet(env, table, method = 'GET', range = 'A:I', body) {
         } catch (error) {
             // Short-lived stale data is preferable to an empty Clients dropdown
             // during a temporary quota spike. Never serve stale data for writes.
-            if (method === 'GET' && error.status === 503 && existing &&
+            if (method === 'GET' && table !== 'Invoices' && error.status === 503 && existing &&
                 Date.now() - existing.at < SHEET_STALE_LIMIT_MS) {
                 console.warn(`Temporary Sheets quota limit for ${table}; serving cached read`);
                 return existing.data;
@@ -282,7 +282,7 @@ function validateCompanySettings(data) {
 function fromRow(r) { let extra = parseJSON(r[8] || '{}', {}); if (!extra || typeof extra !== 'object' || Array.isArray(extra))
     extra = {}; return { ...extra, id: r[0] || '', brand_id: r[1] || '', reference: r[2] || '', name: r[3] || '', status: r[4] || '', amount: Number(r[5] || 0), date: r[6] || '', updated_at: r[7] || '' }; }
 function toRow(r) { const { id, brand_id, reference, name, status, amount, date, updated_at, ...extra } = r; return [id || '', brand_id || '', reference || '', name || '', status || '', Number(amount) || 0, date || '', updated_at || new Date().toISOString(), JSON.stringify(extra)]; }
-async function records(env, table) { const r = await sheet(env, table); return (r.values || []).slice(1).map((cells, i) => ({ row: i + 2, ...fromRow(cells) })).filter(x => x.id && x.status !== 'Deleted'); }
+async function records(env, table, includeDeleted = false) { const r = await sheet(env, table); return (r.values || []).slice(1).map((cells, i) => ({ row: i + 2, ...fromRow(cells) })).filter(x => x.id && (includeDeleted || x.status !== 'Deleted')); }
 function visible(user, r) { return !!r.id && r.status !== 'Deleted'; }
 function clean(body, user, old) { const now = new Date().toISOString(); const fields = ['name', 'reference', 'status', 'amount', 'date', 'client_id', 'email', 'phone', 'address', 'vat_number', 'cr_number', 'project_location', 'same_as_office', 'client_type', 'po_number', 'reference_number', 'notes', 'due_date', 'items', 'discount', 'tax_rate', 'payment_terms', 'maps_url', 'invoice_time', 'invoice_timestamp', 'paid_amount', 'seller_name', 'seller_vat', 'seller_cr', 'seller_address', 'seller_phone', 'seller_email', 'buyer_name', 'buyer_vat', 'buyer_address', 'receiver_name', 'receiver_address', 'receiver_vat', 'subtotal', 'vat_amount', 'adjustments']; const r = { ...(old || {}) }; for (const f of fields)
     if (Object.prototype.hasOwnProperty.call(body, f))
@@ -338,7 +338,7 @@ async function audit(env, user, action, table, record) {
         await sheet(env, 'AuditLogs', 'APPEND', 'A:I', { values: [[
                     crypto.randomUUID(), record.brand_id || '', table, record.id, action,
                     user.username, new Date().toISOString(), record.reference || '',
-                    JSON.stringify({ status: record.status })
+                    JSON.stringify({ status: record.status, original_reference:record.original_reference, revision_of:record.revision_of, archived_status:record.archived_status })
                 ]] });
         return true;
     }
@@ -455,9 +455,9 @@ async function registerCompany(env, body) {
     }
     const existing = await masterClients(env);
     if (existing.some(r => r.email === email)) return { status: 409, error: 'This email is already registered.' };
-    const salt = b64(crypto.getRandomValues(new Uint8Array(24)));
+    const salt = 'v2:'+b64(crypto.getRandomValues(new Uint8Array(24)));
     const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
-    const derived = await crypto.subtle.deriveBits({ name:'PBKDF2', hash:'SHA-256', salt:enc.encode(salt), iterations:100000 }, keyMaterial, 256);
+    const derived = await crypto.subtle.deriveBits({ name:'PBKDF2', hash:'SHA-256', salt:enc.encode(salt), iterations:600000 }, keyMaterial, 256);
     const tenant_id = crypto.randomUUID();
     const now = new Date().toISOString();
     const master = registryEnvironment(env);
@@ -470,12 +470,13 @@ async function loginCompany(env, body) {
     if (!tenant || !await passwordOK(tenant, body.password)) return { status: 401, error: 'Incorrect email or password.' };
     if (tenant.status !== 'Active') return { status: 403, error: 'Your account is pending approval or inactive.' };
     if (!tenant.spreadsheet_id || tenant.provision_state !== 'Ready') return { status: 503, error: 'Account approved; workspace provisioning is not complete. Please contact ALIF SYNC support.' };
-    const payload = { tenant_id: tenant.tenant_id, username: tenant.email, role: 'admin', exp: Date.now() + 8 * 3600000 };
+    const payload = { tenant_id: tenant.tenant_id, username: tenant.email, role: 'admin', sid:crypto.randomUUID(), exp: Date.now() + 8 * 3600000 };
+    await env.SECURITY_STATE.put('session:'+payload.sid,{tenant:tenant.tenant_id,expires:payload.exp});
     return { status: 200, token: await sign(payload, env.AUTH_SECRET), user: { username:tenant.email, company_name:tenant.company_name, role:'admin' } };
 }
 async function tenantSession(env, auth) {
     const user = await verify(auth, env.AUTH_SECRET);
-    if (!user || user.role !== 'admin' || !user.tenant_id) return null;
+    if (!user || !user.sid || !(await env.SECURITY_STATE.get('session:'+user.sid)) || user.role !== 'admin' || !user.tenant_id) return null;
     const tenant = (await masterClients(env)).find(r => r.tenant_id === user.tenant_id && r.email === user.username);
     if (!tenant || tenant.status !== 'Active' || tenant.provision_state !== 'Ready' || !tenant.spreadsheet_id) return null;
     // The browser cannot supply or override this ID: every business route is scoped server-side.
@@ -483,32 +484,49 @@ async function tenantSession(env, auth) {
 }
 
 function errorStatus(message) { return /not found/i.test(message) ? 404 : /permission|not allowed|locked|forbidden/i.test(message) ? 403 : /invalid|required|too many|select|not accessible|brand/i.test(message) ? 400 : 500; }
-export default { async fetch(req, env) {
+async function handle(req, env) {
         const url = new URL(req.url);
         if (!url.pathname.startsWith('/api/'))
             return env.ASSETS ? env.ASSETS.fetch(req) : reply({ error: 'Frontend unavailable' }, 404);
         const origin = cors(req, env);
         if (req.method === 'OPTIONS')
-            return new Response(null, { status: 204, headers: { ...(origin ? { 'access-control-allow-origin': origin } : {}), 'access-control-allow-headers': 'authorization,content-type', 'access-control-allow-methods': 'GET,POST,PATCH,DELETE,OPTIONS' } });
+            return new Response(null, { status: 204, headers: { ...(origin ? { 'access-control-allow-origin': origin } : {}), 'access-control-allow-headers': 'authorization,content-type', 'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS' } });
         if (req.headers.get('Origin') && !origin)
             return reply({ error: 'Origin not allowed' }, 403);
         try {
+            if (req.method !== 'GET' && req.method !== 'HEAD' && req.headers.get('Origin') !== url.origin) return reply({error:'Origin not allowed'},403,origin);
             if (url.pathname === '/api/health')
                 return reply({ ok: true }, 200, origin);
             if (!env.AUTH_SECRET || !env.MASTER_SPREADSHEET_ID || !env.SERVICE_ACCOUNT_JSON)
                 throw Error('Backend master configuration is missing');
+            if (['/api/login','/api/register','/api/recovery/start','/api/recovery/finish'].includes(url.pathname) && req.method==='POST') {
+                const ip=req.headers.get('CF-Connecting-IP')||'unknown';
+                if (!await limit(env,'ip:'+ip,30,600000)) return reply({error:'Too many requests. Try later.'},429,origin);
+            }
             if (url.pathname === '/api/register' && req.method === 'POST') {
                 const result = await registerCompany(env, await req.json());
                 return reply(result, result.status, origin);
             }
+            if (url.pathname.startsWith('/api/recovery/') && req.method==='POST') return recovery(req,env,origin);
             if (url.pathname === '/api/login' && req.method === 'POST') {
-                const result = await loginCompany(env, await req.json());
-                return reply(result, result.status, origin);
+                const body=await req.json(); const email=String(body.email||body.username||'').trim().toLowerCase();
+                if (!await limit(env,'login:'+email,5,600000)) return reply({error:'Too many attempts. Try again in 10 minutes.'},429,origin);
+                const result = await loginCompany(env, body);
+                await securityEvent(env,email,result.status===200?'login':'failed_login',req);
+                if (result.status!==200) return reply(result,result.status,origin);
+                await env.SECURITY_STATE.delete('rate:login:'+email);
+                const {token,...publicResult}=result;
+                return new Response(JSON.stringify(publicResult),{headers:{'content-type':'application/json','cache-control':'no-store','set-cookie':cookie(token)}});
             }
-            const auth = (req.headers.get('authorization') || '').replace(/^Bearer\s+/i, '');
+            const auth = (req.headers.get('Cookie')||'').match(/(?:^|;\s*)raj_session=([^;]+)/)?.[1] || '';
+            if (!['GET','HEAD'].includes(req.method) && req.headers.get('Origin')!==url.origin) return reply({error:'Origin not allowed'},403,origin);
             const session = await tenantSession(env, auth);
             if (!session) return reply({ error: 'Session expired, account inactive or workspace unavailable' }, 401, origin);
             const { user, tenant } = session;
+            if (['/api/logout','/api/logout-all'].includes(url.pathname) && req.method==='POST') {
+                if(url.pathname.endsWith('-all')) await revoke(env,tenant.tenant_id); else await env.SECURITY_STATE.delete('session:'+user.sid);
+                return new Response(JSON.stringify({ok:true}),{headers:{'content-type':'application/json','set-cookie':cookie('',0)}});
+            }
             // All later functions use the tenant-specific sheet, never the central registry.
             env = session.tenantEnv;
             if (url.pathname === '/api/me')
@@ -575,8 +593,8 @@ export default { async fetch(req, env) {
             if (parts[0] !== 'api' || parts[1] !== 'records' || !TABLES.includes(parts[2]))
                 return reply({ error: 'Not found' }, 404, origin);
             const table = parts[2], id = parts[3];
-            if (req.method === 'DELETE') return reply({ error: 'Deletion is disabled for business records.' }, 405, origin);
-            const permission = { GET: 'read', POST: 'create', PATCH: 'update' }[req.method];
+            if (req.method === 'DELETE' && table !== 'Invoices') return reply({ error: 'Deletion is disabled for business records.' }, 405, origin);
+            const permission = { GET: 'read', POST: 'create', PATCH: 'update', DELETE: 'update' }[req.method];
             if (!ROLES[user.role].includes(permission))
                 return reply({ error: 'Permission denied' }, 403, origin);
             if (req.method === 'GET') {
@@ -590,6 +608,8 @@ export default { async fetch(req, env) {
                 if (table === 'Clients')
                     validateClient(b);
                 const rec = cleanSpecial(table, b, clean(b, user, null));
+                if (String(rec.status).trim().toLowerCase() === 'deleted') throw Error('Invalid status');
+                if (table === 'Invoices' && b.revision_of) { const original = (await records(env, table)).find(r=>r.id===b.revision_of); if (!original) throw Error('Original invoice not found'); rec.revision_of=original.id; rec.original_reference=original.reference; }
                 
                 if (table === 'Clients') {
                     rec.name = titleClient(rec.name);
@@ -611,7 +631,8 @@ export default { async fetch(req, env) {
                     const identifier = (settings.invoice_identifier || 'INV').toUpperCase();
                     const includeYear = settings.invoice_include_year !== 'false';
                     const start = Number(settings.invoice_start_number || '1');
-                    const previous = await records(env, 'Invoices');
+                    clearSheetCache(env, 'Invoices');
+                    const previous = await records(env, 'Invoices', true);
                     // Continue the sequence across year/prefix changes, including legacy AP-INV numbers.
                     // Only count values that match the recognized invoice-number structure.
                     const numbers = previous.map(x => {
@@ -627,17 +648,31 @@ export default { async fetch(req, env) {
                 if (!rec.reference || /^(draft|preview)$/i.test(rec.reference.trim()))
                     rec.reference = (table === 'Invoices' ? 'INV' : table === 'ProformaInvoices' ? 'PI' : table === 'DeliveryNotes' ? 'DN' : table.slice(0, 3).toUpperCase()) + '-' + new Date().getUTCFullYear() + '-' + rec.id.slice(0, 12).toUpperCase();
                 await sheet(env, table, 'APPEND', 'A:I', { values: [toRow(rec)] });
-                const logged = await audit(env, user, 'create', table, rec);
+                const logged = await audit(env, user, rec.revision_of ? 'revision' : 'create', table, rec);
                 return reply({ record: rec, audit_warning: !logged }, 201, origin);
             }
             if ((req.method === 'PATCH' || req.method === 'DELETE') && id) {
+                clearSheetCache(env,table);
                 const data = await records(env, table);
                 const old = data.find(r => r.id === id && visible(user, r));
 
                 if (!old)
                     return reply({ error: 'Record not found' }, 404, origin);
+                if (req.method === 'DELETE') {
+                    const {row, ...original}=old;
+                    const rec={...original,status:'Deleted', archived_status:original.status, archived_at:new Date().toISOString(), archived_by:user.username};
+                    const token=await googleToken(env);
+                    const root=`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(env.SPREADSHEET_ID)}`;
+                    const headers={authorization:'Bearer '+token,'content-type':'application/json'};
+                    const meta=await googleSheetsRequest(root+'?fields=sheets.properties', {headers}, table);
+                    const sheetId=meta.sheets.find(x=>x.properties.title===table).properties.sheetId;
+                    await googleSheetsRequest(root+':batchUpdate',{method:'POST',headers,body:JSON.stringify({requests:[{updateCells:{start:{sheetId,rowIndex:row-1,columnIndex:0},rows:[{values:toRow(rec).map(v=>({userEnteredValue:typeof v==='number'?{numberValue:v}:{stringValue:String(v)}}))}],fields:'userEnteredValue'}},{updateDimensionProperties:{range:{sheetId,dimension:'ROWS',startIndex:row-1,endIndex:row},properties:{hiddenByUser:true},fields:'hiddenByUser'}}]})},table);
+                    clearSheetCache(env,table);
+                    const logged=await audit(env,user,'archive',table,rec);
+                    return reply({ok:true,audit_warning:!logged},200,origin);
+                }
                 const b = await req.json();
-                
+                if (table==='Invoices' && Object.keys(b).some(k=>!['status','paid_amount'].includes(k))) return reply({error:'Create a revised invoice instead of changing the original.'},403,origin);
                 if (DOCS.includes(table)) {
                     const financial = ['amount','subtotal','vat_amount','tax_rate','discount','adjustments'];
                     for (const key of financial) if (Object.prototype.hasOwnProperty.call(b,key) && JSON.stringify(b[key]) !== JSON.stringify(old[key]))
@@ -658,7 +693,7 @@ export default { async fetch(req, env) {
                     return reply({ error: 'Client name modification not allowed' }, 403, origin);
                 if (user.role !== 'admin' && DOCS.includes(table) && (('client_id' in b && b.client_id !== old.client_id) || ('name' in b && b.name !== old.name)))
                     return reply({ error: 'Only admin can change the document client/name' }, 403, origin);
-                if (req.method === 'PATCH' && b.status === 'Deleted')
+                if (req.method === 'PATCH' && String(b.status).trim().toLowerCase() === 'deleted')
                     return reply({ error: 'Use delete action to archive' }, 400, origin);
                 const { row, ...original } = old;
                 const rec = ((table === 'Invoices' && (original.invoice_version === 2 || 'items' in b)) || (table === 'DeliveryNotes' && (original.delivery_version === 2 || 'items' in b))) ? cleanSpecial(table, b, clean(b, user, original)) : clean(b, user, original);
@@ -681,6 +716,39 @@ export default { async fetch(req, env) {
         }
         catch (e) {
             console.error(e);
-            return reply({ error: e.message || 'Unexpected server error' }, e.status || errorStatus(e.message || ''), origin);
+            const status=e.status||errorStatus(e.message||''); return reply({error:status>=500?'Server temporarily unavailable':e.message},status,origin);
         }
-    } };
+    }
+
+async function securityEvent(env,email,action,req){await env.SECURITY_STATE.put('event:'+Date.now()+':'+crypto.randomUUID(),{email,action,ip:req.headers.get('CF-Connecting-IP')||'',at:new Date().toISOString()});}
+function cookie(token,age=28800){return `raj_session=${token}; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=${age}`;}
+async function limit(env,k,max,window){const key='rate:'+k;const now=Date.now();let v=await env.SECURITY_STATE.get(key);if(!v||v.until<=now)v={count:0,until:now+window};if(v.count>=max)return false;v.count++;await env.SECURITY_STATE.put(key,v);return true;}
+async function revoke(env,tenant){for(const [k,v] of await env.SECURITY_STATE.list({prefix:'session:'}))if(v.tenant===tenant)await env.SECURITY_STATE.delete(k);}
+async function recovery(req,env,origin){
+ const b=await req.json(), email=String(b.email||'').trim().toLowerCase();
+ if(email.length>254||!email.includes('@'))return reply({error:'Enter a valid email'},400,origin);
+ const k='otp:'+email, now=Date.now();
+ if(req.url.endsWith('/start')){
+  if(!await limit(env,'otp:'+email,1,60000))return reply({error:'Wait 60 seconds before resending'},429,origin);
+  if(!env.RESEND_API_KEY||!env.RESET_FROM_EMAIL)return reply({error:'Email recovery is not configured'},503,origin);
+  const tenant=(await masterClients(env)).find(t=>t.email===email&&t.status==='Active');
+  if(tenant){let n;do{n=crypto.getRandomValues(new Uint32Array(1))[0]}while(n>=4294000000);const otp=String(n%1000000).padStart(6,'0');
+   const digest=b64(await crypto.subtle.sign('HMAC',await key(env.AUTH_SECRET),enc.encode(email+'|'+otp)));await env.SECURITY_STATE.put(k,{digest,expires:now+300000,attempts:0,tenant:tenant.tenant_id});
+   const r=await fetch('https://api.resend.com/emails',{method:'POST',headers:{authorization:'Bearer '+env.RESEND_API_KEY,'content-type':'application/json'},body:JSON.stringify({from:env.RESET_FROM_EMAIL,to:[tenant.email],subject:'Password reset code',text:`Your password reset code is ${otp}. It expires in 5 minutes. If you did not request it, ignore this email.`})});if(!r.ok){await env.SECURITY_STATE.delete(k);console.error('Recovery email failed',r.status);}
+  }return reply({message:'If the account is eligible, a code has been sent.'},200,origin);
+ }
+ if(!req.url.endsWith('/finish'))return reply({error:'Not found'},404,origin);
+ if(typeof b.password!=='string'||b.password.length<12||b.password.length>128)return reply({error:'Use 12–128 characters'},400,origin);
+ const v=await env.SECURITY_STATE.get(k);if(!v||v.expires<now||v.attempts>=5)return reply({error:'Invalid or expired code'},400,origin);
+ v.attempts++;await env.SECURITY_STATE.put(k,v);
+ if(!/^\d{6}$/.test(String(b.otp))||!safeEqual(v.digest,b64(await crypto.subtle.sign('HMAC',await key(env.AUTH_SECRET),enc.encode(email+'|'+String(b.otp))))))return reply({error:'Invalid or expired code'},400,origin);
+ const tenant=(await masterClients(env)).find(t=>t.tenant_id===v.tenant&&t.email===email&&t.status==='Active');if(!tenant)return reply({error:'Invalid or expired code'},400,origin);
+ const salt='v2:'+b64(crypto.getRandomValues(new Uint8Array(24)));const raw=await crypto.subtle.importKey('raw',enc.encode(b.password),'PBKDF2',false,['deriveBits']);const hash=b64(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:enc.encode(salt),iterations:600000},raw,256));
+ await revoke(env,tenant.tenant_id);await env.SECURITY_STATE.delete(k);await sheet(registryEnvironment(env),'Clients','PUT',`E${tenant.row}:F${tenant.row}`,{values:[[salt,hash]]});await securityEvent(env,email,'password_reset',req);return reply({ok:true},200,origin);
+}
+export class SecurityCoordinator {
+ constructor(ctx,env){this.ctx=ctx;this.env=env;this.tail=Promise.resolve();}
+ async alarm(){const now=Date.now();for(const [k,v] of await this.ctx.storage.list())if((v.expires&&v.expires<now)||(v.until&&v.until<now)||(k.startsWith('event:')&&Date.parse(v.at)<now-90*86400000))await this.ctx.storage.delete(k);await this.ctx.storage.setAlarm(now+86400000);}
+ async fetch(req){if(!await this.ctx.storage.getAlarm())await this.ctx.storage.setAlarm(Date.now()+86400000);const run=()=>handle(req,{...this.env,SECURITY_STATE:this.ctx.storage});const next=this.tail.then(run,run);this.tail=next.catch(()=>{});return next;}
+}
+export default {fetch(req,env){if(!new URL(req.url).pathname.startsWith('/api/'))return env.ASSETS.fetch(req);return env.SECURITY_COORDINATOR.get(env.SECURITY_COORDINATOR.idFromName('global')).fetch(req);}};

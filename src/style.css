@@ -766,3 +766,6 @@
 .company-bank-settings .section-title{margin-bottom:15px}
 .company-bank-settings .section-title p{font-size:12px;color:var(--muted);margin-top:6px}
 @media(max-width:650px){.app-shell .alif-nav-top{gap:8px}.app-shell .alif-nav-brand{flex-basis:110px}.company-bank-settings{padding:14px}}
+
+.row-actions .invoice-archive { color: #fff; background: #b42335; border: 1px solid #b42335; border-radius: 8px; }
+.row-actions .invoice-archive:hover { background: #8e1928; color: #fff; }
