@@ -486,6 +486,17 @@ export function DocumentModal({ kind, editing, clients, role, request, onSaved, 
     });
     const chooseClient = id => { const c = clientList.find(x => x.id === id); setForm(f => ({ ...f, client_id: id, name: c?.name || '', buyer_name: c?.name || '', buyer_address: c?.address || '', buyer_vat: c?.vat_number || '', receiver_name: c?.name || '', receiver_address: c?.address || '', receiver_vat: c?.vat_number || '' })); };
     const totals = useMemo(() => invoiceTotals(cleanDocumentLines(form.items), form.adjustments), [form.items, form.adjustments]);
+    const summaryBreakdown = useMemo(() => {
+        const rates = new Map();
+        let base = 0;
+        for (const line of cleanDocumentLines(form.items)) {
+            const amounts = invoiceLineAmounts(line);
+            const rate = Number(line.vat_rate ?? 15);
+            base += amounts.base;
+            rates.set(rate, num((rates.get(rate) || 0) + amounts.vat));
+        }
+        return { base: num(base), rates: [...rates.entries()].sort((a, b) => a[0] - b[0]) };
+    }, [form.items]);
     const previewRecord = () => ({ ...form, items: cleanDocumentLines(form.items), seller_name_ar: form.seller_name_ar || company?.name_ar || '', seller_email: company?.email || form.seller_email || '', seller_website: company?.website || '', seller_address: form.seller_address || [company?.address,company?.district,company?.city,company?.postal_code].filter(Boolean).join(', '), company_logo: form.company_logo || company?.logo_data || '', po_number: form.reference_number || form.po_number || '', reference: form.reference || '', buyer_name: form.buyer_name || form.name, buyer_address: form.buyer_address || clientList.find(x => x.id === form.client_id)?.address || '', buyer_vat: form.buyer_vat || clientList.find(x => x.id === form.client_id)?.vat_number || '', receiver_address: form.receiver_address || clientList.find(x => x.id === form.client_id)?.address || '', receiver_vat: form.receiver_vat || clientList.find(x => x.id === form.client_id)?.vat_number || '', subtotal: totals.subtotal, vat_amount: totals.vat, amount: totals.total });
 
     async function persist() { 
@@ -650,6 +661,21 @@ export function DocumentModal({ kind, editing, clients, role, request, onSaved, 
                             
                         </div>
                         
+                        <dl className="alif-invoice-breakdown" aria-label="Invoice financial breakdown" style={{display:'grid', gridTemplateColumns:'minmax(0, 1fr) auto', gap:'12px 20px', margin:'0', padding:'12px 0', color:'inherit'}}>
+                            {[
+                                ['Subtotal (Before Discount & VAT)', summaryBreakdown.base],
+                                ['Total Discount', totals.discount],
+                                ['Taxable Amount', totals.subtotal],
+                                ...summaryBreakdown.rates.map(([rate, amount]) => [`VAT (${rate}%)`, amount]),
+                                ...(summaryBreakdown.rates.length !== 1 ? [['Total VAT', totals.vat]] : []),
+                                ['Total Including VAT', num(totals.subtotal + totals.vat)]
+                            ].map(([label, amount]) => (
+                                <React.Fragment key={label}>
+                                    <dt style={{display:'block', margin:0, fontWeight: label === 'Total Including VAT' ? 700 : 500}}>{label}</dt>
+                                    <dd style={{display:'block', margin:0, textAlign:'right', whiteSpace:'nowrap', fontWeight:700, fontVariantNumeric:'tabular-nums'}}>{sar(amount)}</dd>
+                                </React.Fragment>
+                            ))}
+                        </dl>
                         <div className="adjustment-editor">
                             <div className="adjustment-heading">
                                 <div><strong>Additional Charges / Deductions</strong></div>
