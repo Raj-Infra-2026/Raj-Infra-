@@ -1,7 +1,7 @@
 /** Offline ALIF SYNC integration tests. Does not contact Google or ZATCA. */
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
-import worker from '../worker/index.js';
+import worker, { SecurityCoordinator } from '../worker/index.js';
 const { privateKey } = generateKeyPairSync('rsa',{modulusLength:2048,privateKeyEncoding:{type:'pkcs8',format:'pem'},publicKeyEncoding:{type:'spki',format:'pem'}});
 const registryHeaders = ['tenant_id','company_name','owner_name','email','password_salt','password_hash','phone','status','spreadsheet_id','created_at','provision_state','provisioned_at','provision_error'];
 const recordHeaders = ['id','brand_id','reference','name','status','amount','date','updated_at','data_json'];
@@ -29,6 +29,10 @@ globalThis.fetch = async (url,options={})=>{
  return Response.json({values:rows});
 };
 const env={AUTH_SECRET:'random-test-secret-ALIF',MASTER_SPREADSHEET_ID:'MASTER',SERVICE_ACCOUNT_JSON:JSON.stringify({client_email:'account@example.com',private_key:privateKey}),ALLOW_TAX_INVOICE_ISSUANCE:'false'};
+const storageMap=new Map(); let alarm=null;
+const storage={get:async k=>storageMap.get(k),put:async(k,v)=>storageMap.set(k,v),delete:async k=>storageMap.delete(k),list:async()=>storageMap,getAlarm:async()=>alarm,setAlarm:async v=>{alarm=v;}};
+const coordinator=new SecurityCoordinator({storage},env);
+env.SECURITY_COORDINATOR={idFromName:n=>n,get:()=>coordinator};
 async function call(path,method='GET',token='',body) {
  const r=await worker.fetch(new Request('https://alif.example/api'+path,{method,headers:{...(token?{Authorization:'Bearer '+token}:{})},...(body?{body:JSON.stringify(body)}:{})}),env);
  return {status:r.status,data:await r.json()};

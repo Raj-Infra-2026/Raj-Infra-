@@ -49,12 +49,34 @@ catch {
 function safeEqual(a, b) { if (typeof a !== 'string' || typeof b !== 'string')
     return false; let d = a.length ^ b.length; for (let i = 0; i < Math.max(a.length, b.length); i++)
     d |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0); return d === 0; }
-async function passwordOK(u, password) { if (typeof password !== 'string' || password.length > 256)
-    return false; if (u.password_hash && u.password_salt) {
-    const raw = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
-    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(u.password_salt), iterations: u.password_salt.startsWith('v2:') ? 600000 : 100000 }, raw, 256);
-    return safeEqual(b64(bits), u.password_hash);
-} return false; }
+// Version 3 uses six sequential native PBKDF2 stages, each within the
+// Workers per-call iteration ceiling. Version 1 and 2 retain their original format.
+async function derivePassword(password, salt) {
+    let material = enc.encode(password);
+    const stages = salt.startsWith('v3:') ? 6 : 1;
+    for (let i = 0; i < stages; i++) {
+        const raw = await crypto.subtle.importKey('raw', material, 'PBKDF2', false, ['deriveBits']);
+        material = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256',
+            salt: enc.encode(stages === 1 ? salt : `${salt}:${i}`),
+            iterations: salt.startsWith('v2:') ? 600000 : 100000 }, raw, 256);
+    }
+    return b64(material);
+}
+async function newPassword(password) {
+    const salt = 'v3:' + b64(crypto.getRandomValues(new Uint8Array(24)));
+    return { salt, hash: await derivePassword(password, salt) };
+}
+async function passwordOK(u, password) {
+    if (typeof password !== 'string' || password.length > 256 || !u.password_hash || !u.password_salt) return false;
+    try { return safeEqual(await derivePassword(password, u.password_salt), u.password_hash); }
+    catch (e) {
+        if (u.password_salt.startsWith('v2:') && /iteration|not supported/i.test(String(e.message))) {
+            const err = Error('Password verification unavailable. Please use password recovery or contact support.');
+            err.status = 400; throw err;
+        }
+        throw e;
+    }
+}
 async function googleToken(env) { if (tokenCache.value && Date.now() < tokenCache.expires)
     return tokenCache.value; if (tokenPending)
     return tokenPending; tokenPending = (async () => { const sa = parseJSON(env.SERVICE_ACCOUNT_JSON, {}); if (!sa.client_email || !sa.private_key)
@@ -470,13 +492,11 @@ async function registerCompany(env, body) {
     }
     const existing = await masterClients(env);
     if (existing.some(r => r.email === email)) return { status: 409, error: 'This email is already registered.' };
-    const salt = 'v2:'+b64(crypto.getRandomValues(new Uint8Array(24)));
-    const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
-    const derived = await crypto.subtle.deriveBits({ name:'PBKDF2', hash:'SHA-256', salt:enc.encode(salt), iterations:600000 }, keyMaterial, 256);
+    const { salt, hash } = await newPassword(password);
     const tenant_id = crypto.randomUUID();
     const now = new Date().toISOString();
     const master = registryEnvironment(env);
-    await sheet(master, 'Clients', 'APPEND', 'A:M', { values: [[tenant_id, company_name, owner_name, email, salt, b64(derived), phone, 'Pending', '', now, 'Pending', '', '']] });
+    await sheet(master, 'Clients', 'APPEND', 'A:M', { values: [[tenant_id, company_name, owner_name, email, salt, hash, phone, 'Pending', '', now, 'Pending', '', '']] });
     return { status: 201, message: 'Registration received. Your account is pending manual approval.' };
 }
 async function loginCompany(env, body) {
@@ -764,7 +784,7 @@ async function recovery(req,env,origin){
  v.attempts++;await env.SECURITY_STATE.put(k,v);
  if(!/^\d{6}$/.test(String(b.otp))||!safeEqual(v.digest,b64(await crypto.subtle.sign('HMAC',await key(env.AUTH_SECRET),enc.encode(email+'|'+String(b.otp))))))return reply({error:'Invalid or expired code'},400,origin);
  const tenant=(await masterClients(env)).find(t=>t.tenant_id===v.tenant&&t.email===email&&t.status==='Active');if(!tenant)return reply({error:'Invalid or expired code'},400,origin);
- const salt='v2:'+b64(crypto.getRandomValues(new Uint8Array(24)));const raw=await crypto.subtle.importKey('raw',enc.encode(b.password),'PBKDF2',false,['deriveBits']);const hash=b64(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:enc.encode(salt),iterations:600000},raw,256));
+ const { salt, hash } = await newPassword(b.password);
  await revoke(env,tenant.tenant_id);await env.SECURITY_STATE.delete(k);await sheet(registryEnvironment(env),'Clients','PUT',`E${tenant.row}:F${tenant.row}`,{values:[[salt,hash]]});await securityEvent(env,email,'password_reset',req);return reply({ok:true},200,origin);
 }
 export class SecurityCoordinator {

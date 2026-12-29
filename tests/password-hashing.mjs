@@ -1,0 +1,18 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { pbkdf2Sync, webcrypto } from 'node:crypto';
+const source=readFileSync(new URL('../worker/index.js',import.meta.url),'utf8');
+const native=webcrypto.subtle;
+const crypto={getRandomValues:webcrypto.getRandomValues.bind(webcrypto),subtle:{importKey:native.importKey.bind(native),deriveBits:(params,...args)=>{if(params.iterations>100000)throw Error('iteration limit');return native.deriveBits(params,...args);}}};
+const helpers=new Function('crypto',source.slice(source.indexOf('const enc ='),source.indexOf('async function googleToken'))+';return {newPassword,passwordOK};')(crypto);
+const password='correct horse battery staple';
+const account=await helpers.newPassword(password);
+assert.match(account.salt,/^v3:/);
+let material=Buffer.from(password);for(let i=0;i<6;i++)material=pbkdf2Sync(material,`${account.salt}:${i}`,100000,32,'sha256');
+assert.equal(account.hash,material.toString('base64url'));
+const row={password_salt:account.salt,password_hash:account.hash};
+assert.equal(await helpers.passwordOK(row,password),true);
+assert.equal(await helpers.passwordOK(row,'wrong password'),false);
+const salt='legacy-salt';assert.equal(await helpers.passwordOK({password_salt:salt,password_hash:pbkdf2Sync(password,salt,100000,32,'sha256').toString('base64url')},password),true);
+await assert.rejects(helpers.passwordOK({password_salt:'v2:legacy',password_hash:'x'},password),/recovery/);
+console.log('PASS: v3 creation, reference hash, correct/wrong password, legacy v1, v2 cap handling');
